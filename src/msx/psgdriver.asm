@@ -389,6 +389,23 @@ SOUNDDRV_EXEC_L1:
     ; ■チャンネル全体の処理
     CALL SOUNDDRV_SETPSG_MIXING     ; ミキシング(PSGレジスタ7)設定処理
 
+    ; ■全トラック終了チェック
+    ; BGM/SFX全トラックの先頭アドレスがゼロなら演奏中ビットを落とす
+    ; (ダミーワークも含めて7トラック分を走査する。ダミーは常にゼロ)
+    LD HL,SOUNDDRV_BGMWK+3          ; HL <- BGMトラック1の先頭アドレス位置
+    LD B,7                          ; BGM3 + ダミー1 + SFX3
+SOUNDDRV_EXEC_ENDCHK:
+    LD A,(HL)
+    INC HL
+    OR (HL)
+    JR NZ,SOUNDDRV_EXIT             ; まだ演奏中のトラックがある
+    LD DE,15
+    ADD HL,DE                       ; 次のトラックの先頭アドレス位置へ
+    DJNZ SOUNDDRV_EXEC_ENDCHK
+    LD A,(SOUNDDRV_STATE)
+    AND ~SOUNDDRV_STATE_PLAY        ; 演奏中ビットのみクリア(一時停止ビットは保持)
+    LD (SOUNDDRV_STATE),A
+
 SOUNDDRV_EXIT:
 ;    RET
     JP SOUNDDRV_H_TIMI_BACKUP
