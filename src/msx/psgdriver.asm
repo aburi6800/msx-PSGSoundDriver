@@ -1,9 +1,30 @@
 ; ====================================================================================================
 ;
-; PSG Sound Driver
+; PSG Sound Driver  Version 2.0.0
 ;
 ; licence:MIT Licence
 ; copyright-holders:Hitoshi Iwai(aburi6800)
+;
+; 互換性:
+;   - 公開API (SOUNDDRV_INIT/EXEC/BGMPLAY/SFXPLAY/STOP/PAUSE/RESUME/STATE) と
+;     BGM/SFXデータ形式は従来版と同一。
+;   - ワークエリアの内部レイアウトは従来版と異なる。利用側がワークを直接
+;     参照している場合は SOUNDDRV_ACTIVE_MASK を使うこと。
+;       bit0-2: BGMトラック0-2 再生中
+;       bit3-5: SFXトラック0-2 再生中
+;   - 音長0は仕様外。従来版では約256フレーム持続したが、本版では255として扱う。
+;
+; 主な効率化:
+;   - ウェイト確認をSOUNDDRV_EXECにインライン展開し、ウェイト=0を未登録/終了とする
+;   - ACTIVE_MASK / SFX_MASK により、終了チェックとSFX再生中判定をAND一発にする
+;   - ミキシングは変化時のみ再計算する (値はR7のビット位置にシフト済みで保持)
+;   - シーケンスポインタをDEに保持し、コマンド判定を頻度順にする
+;   - 優先度はトラックごとではなくBGM/SFXごとに1バイトで保持する
+;   - PSGレジスタはBIOS (WRTPSG/GICINI) 経由ではなくI/Oポート ($A0/$A1) 直書き。
+;     WRTPSGは内部でEIするため、割り込みハンドラ内やDI区間から呼ぶと
+;     割り込みが再許可されてしまう (実BIOSではレジスタ選択とデータ書き込みの
+;     間にもEIが入る)。本ドライバはPSGを占有する前提で、PLAY文のキュー初期化
+;     (GICINIの副作用) は行わない。
 ;
 ; ====================================================================================================
 
@@ -17,6 +38,7 @@ PUBLIC SOUNDDRV_STOP
 PUBLIC SOUNDDRV_PAUSE
 PUBLIC SOUNDDRV_RESUME
 PUBLIC SOUNDDRV_STATE
+PUBLIC SOUNDDRV_ACTIVE_MASK
 
 ; ====================================================================================================
 ; DRIVER INITIALIZE
@@ -30,43 +52,46 @@ SOUNDDRV_INIT:
     PUSH IX
     PUSH IY
 
-;	CALL GICINI		                ; GICINI	PSGの初期化
-	CALL $0090		                ; GICINI	PSGの初期化
+    ; ■PSG初期化 (I/O直書き: R0-R13を0、R7のみ全OFF設定)
+    LD B,14
+    XOR A
+SOUNDDRV_INIT_PSG:
+    OUT ($A0),A                     ; レジスタ選択
+    PUSH AF
+    CP 7
+    JR NZ,SOUNDDRV_INIT_PSG_ZERO
+    LD A,%10111111                  ; R7: 全チャンネルOFF (bit7=1,bit6=0)
+    JR SOUNDDRV_INIT_PSG_WRITE
+SOUNDDRV_INIT_PSG_ZERO:
+    XOR A
+SOUNDDRV_INIT_PSG_WRITE:
+    OUT ($A1),A                     ; データ書き込み
+    POP AF
+    INC A
+    DJNZ SOUNDDRV_INIT_PSG
 
     ; ■H.TIMIバックアップ
-;    LD HL,H_TIMI                    ; 転送元
-    LD HL,$FD9F                     ; 転送元
-    LD DE,SOUNDDRV_H_TIMI_BACKUP    ; 転送先
-    LD BC,5                         ; 転送バイト数
+    LD HL,$FD9F
+    LD DE,SOUNDDRV_H_TIMI_BACKUP
+    LD BC,5
     LDIR
 
     ; ■H.TIMI書き換え
     LD A,$C3                        ; JP
-    LD HL,SOUNDDRV_EXEC             ; サウンドドライバのアドレス
-;    LD (H_TIMI+0),A
+    LD HL,SOUNDDRV_EXEC
     LD ($FD9F+0),A
-;    LD (H_TIMI+1),HL
     LD ($FD9F+1),HL
 
-    ; ■音を出す設定
-	LD A,7			                ; PSGレジスタ番号=7(チャンネル設定)
-	LD E,%10111111	                ; 各チャンネルのON/OFF設定 0:ON 1:OFF,10+NOISE C～A+TONE C～A
-                                    ; 初期状態では全てOFFとする
-;	CALL WRTPSG		                ; BIOS WRTPSG  PSGレジスタへデータを書き込み
-    CALL $0093                      ; BIOS WRTPSG  PSGレジスタへデータを書き込み
-
-    ; ■ ドライバステータス初期化
-    LD A,SOUNDDRV_STATE_STOP
+    ; ■ステータス/マスク/優先度初期化
+    XOR A
     LD (SOUNDDRV_STATE),A
+    LD (SOUNDDRV_ACTIVE_MASK),A
+    LD (SOUNDDRV_SFX_MASK),A
+    LD (SOUNDDRV_MIX_DIRTY),A
+    LD (SOUNDDRV_BGM_PRI),A
+    LD (SOUNDDRV_SFX_PRI),A
 
-    ; ■ ドライバワークエリア初期化
-    LD HL,SOUNDDRV_WK_MIXING_TONE
-    LD (HL),0
-
-    LD HL,SOUNDDRV_WK_MIXING_NOISE
-    LD (HL),0
-
-    ; ■ BGM/SFXワークエリア初期化
+    ; ■BGM/SFXワークエリア初期化 (6トラック分すべて)
     LD HL,SOUNDDRV_BGMWK
     LD B,SOUNDDRV_WORK_DATASIZE*6
 SOUNDDRV_INIT_2:
@@ -81,18 +106,12 @@ SOUNDDRV_INIT_2:
     POP BC
     POP AF
     EI
-
     RET
 
 
 ; ====================================================================================================
 ; BGM PLAY
-; IN  : HL = BGMデータの先頭アドレス
-;            BGMデータの構成は以下とする
-;              テンポ:1byte
-;              トラック1のデータアドレス:2byte
-;              トラック2のデータアドレス:2byte
-;              トラック3のデータアドレス:2byte
+; IN  : HL = BGMデータの先頭アドレス (優先度1byte + トラックアドレス2byte x3)
 ; ====================================================================================================
 SOUNDDRV_BGMPLAY:
     DI
@@ -103,19 +122,17 @@ SOUNDDRV_BGMPLAY:
     PUSH IX
     PUSH IY
 
-    ; ■各チャンネルの初期設定
-    PUSH HL
-    XOR A
-    CALL SOUNDDRV_GETWKADDR         ; HL <- 対象トラックのワークエリア先頭アドレス
-    PUSH HL                         ; IX <- HL
-    POP IX
-    POP HL
-
-    ; ■BGMトラックにBGMデータを設定
+    LD A,(HL)                       ; 優先度
+    LD (SOUNDDRV_BGM_PRI),A
+    INC HL
+    LD IX,SOUNDDRV_BGMWK
+    XOR A                           ; A=0: BGM
     CALL SOUNDDRV_INITWK
 
+    LD A,1
+    LD (SOUNDDRV_MIX_DIRTY),A
     LD A,(SOUNDDRV_STATE)
-    OR SOUNDDRV_STATE_PLAY          ; サウンドドライバの状態を再生中にする
+    OR SOUNDDRV_STATE_PLAY
     LD (SOUNDDRV_STATE),A
 
     POP IY
@@ -125,18 +142,12 @@ SOUNDDRV_BGMPLAY:
     POP BC
     POP AF
     EI
-
     RET
 
 
 ; ====================================================================================================
 ; SFX PLAY
-; IN  : HL = SFXデータの先頭アドレス
-;            SFXデータの構成は以下とする
-;              テンポ:1byte
-;              トラック1のデータアドレス:2byte ゼロ=なし
-;              トラック2のデータアドレス:2byte ゼロ=なし
-;              トラック3のデータアドレス:2byte ゼロ=なし
+; IN  : HL = SFXデータの先頭アドレス (優先度1byte + トラックアドレス2byte x3)
 ; ====================================================================================================
 SOUNDDRV_SFXPLAY:
     DI
@@ -147,31 +158,26 @@ SOUNDDRV_SFXPLAY:
     PUSH IX
     PUSH IY
 
-    ; ■プライオリティ判定
-    PUSH HL                         ; HL -> SPに退避
-    XOR A                           ; BGMトラックの先頭トラック番号
-    CALL SOUNDDRV_GETWKADDR         ; HL <- 対象トラックのワークエリア先頭アドレス
-    PUSH HL
-    POP IX                          ; IX <- HL
-    LD B,(IX+15)                    ; B <- 再生中のBGMトラックのプライオリティ
+    ; ■プライオリティ判定 (従来版と同じくBGMとSFXの優先度のORと比較する)
+    LD A,(SOUNDDRV_BGM_PRI)
+    LD B,A
+    LD A,(SOUNDDRV_SFX_PRI)
+    OR B
+    LD B,A
+    LD A,(HL)                       ; SFXデータのプライオリティ
+    CP B
+    JR C,SOUNDDRV_SFXPLAY_EXIT      ; 優先度が低ければ再生しない
 
-    LD A,4                          ; SFXトラックの先頭トラック番号
-    CALL SOUNDDRV_GETWKADDR         ; HL <- 対象トラックのワークエリア先頭アドレス
-    PUSH HL
-    POP IX                          ; IX <- HL
-    LD A,(IX+15)                    ; A <- 再生中のSFXトラックのプライオリティ
-    OR B                            ; A <- 再生中のBGM+SFXのプライオリティ値
-    LD B,A                          ; B <- A (この後のCPの挙動を今までと同じにするための措置)
-    POP HL                          ; HL <- SPから復元(SFXデータのアドレス)
-    LD A,(HL)                       ; B <- SFXデータのプライオリティ
-    CP B                            ; 再生中のBGM+SFXのプライオリティ値 - SFXデータのプライオリティ値
-    JR C,SOUNDDRV_SFXPLAY_EXIT      ; キャリーフラグONの場合は処理せずに終了する
-
-    ; ■SFXトラックにSFXデータを設定
+    LD (SOUNDDRV_SFX_PRI),A
+    INC HL
+    LD IX,SOUNDDRV_SFXWK
+    LD A,$80                        ; A=$80: SFX (ワークのフラグbit7)
     CALL SOUNDDRV_INITWK
 
+    LD A,1
+    LD (SOUNDDRV_MIX_DIRTY),A
     LD A,(SOUNDDRV_STATE)
-    OR SOUNDDRV_STATE_PLAY          ; サウンドドライバの状態を再生中にする
+    OR SOUNDDRV_STATE_PLAY
     LD (SOUNDDRV_STATE),A
 
 SOUNDDRV_SFXPLAY_EXIT:
@@ -182,52 +188,113 @@ SOUNDDRV_SFXPLAY_EXIT:
     POP BC
     POP AF
     EI
-
     RET
 
 ; ----------------------------------------------------------------------------------------------------
-; ワークエリア初期化処理
-; IN  : A = プライオリティ値
-;       HL = 設定対象のBGM/SFXデータのアドレス
-;       IX = 設定対象のBGM/SFXトラックワークのアドレス
+; ワークエリア初期化処理 (再生開始時のみ呼ばれるので速度より分かりやすさ優先)
+; IN  : HL = トラックアドレス3個の先頭
+;       IX = 設定対象のトラックワーク先頭
+;       A  = $00:BGM / $80:SFX
 ; ----------------------------------------------------------------------------------------------------
 SOUNDDRV_INITWK:
+    LD (SOUNDDRV_TMP_FLAG),A
     LD B,3                          ; チャンネル数
+    LD C,%00000001                  ; チャンネルマスク
 
 SOUNDDRV_INITWK_L1:
-    LD A,(HL)                       ; A <- プライオリティ
-    INC HL
-    LD E,(HL)                       ; DE <- BGM/SFXデータの先頭アドレス
+    ; ACTIVE_MASK上のビット位置を求める (BGM:bit0-2 / SFX:bit3-5)
+    LD A,C
+    LD E,A
+    LD A,(SOUNDDRV_TMP_FLAG)
+    OR A
+    JR Z,SOUNDDRV_INITWK_BITDONE
+    LD A,E
+    ADD A,A
+    ADD A,A
+    ADD A,A
+    LD E,A
+SOUNDDRV_INITWK_BITDONE:
+    LD A,E
+    LD (SOUNDDRV_TMP_BIT),A
+
+    ; トラックデータアドレス取得
+    LD E,(HL)
     INC HL
     LD D,(HL)
-
-    ;   ウェイトカウンタ
-    ;   最初に必ずゼロになるように、初期値を1とする
-    LD (IX),1
-
-    ;   次に読むBGM/SFXデータのアドレス
-    ;   データの先頭アドレスを初期値とする
-    LD (IX+1),E
+    INC HL
+    LD (IX+1),E                     ; 次に読むアドレス
     LD (IX+2),D
-
-    ;   BGM/SFXデータの先頭アドレス
-    LD (IX+3),E
+    LD (IX+3),E                     ; ループ先頭アドレス
     LD (IX+4),D
+    LD (IX+5),0                     ; デチューン
 
-    ;   デチューン値
-    LD (IX+5),0
+    LD A,D
+    OR E
+    JR Z,SOUNDDRV_INITWK_INACTIVE
 
-    ;   ミキシング (bit0=Tont,bit1=Noise 0=On,1=Off)
-    LD (IX+6),%11
+    ; アドレスあり: 最初のフレームで必ず処理されるようウェイト=1
+    LD (IX+0),1
+    LD A,(SOUNDDRV_TMP_BIT)
+    LD E,A
+    LD A,(SOUNDDRV_ACTIVE_MASK)
+    OR E
+    LD (SOUNDDRV_ACTIVE_MASK),A
+    LD A,(SOUNDDRV_TMP_FLAG)
+    OR A
+    JR Z,SOUNDDRV_INITWK_CONST
+    LD A,(SOUNDDRV_SFX_MASK)
+    OR C
+    LD (SOUNDDRV_SFX_MASK),A
+    JR SOUNDDRV_INITWK_CONST
 
-    ;   プライオリティ
-    LD (IX+15),A
+SOUNDDRV_INITWK_INACTIVE:
+    ; アドレスなし: ウェイト=0 (未登録)
+    LD (IX+0),0
+    LD A,(SOUNDDRV_TMP_BIT)
+    CPL
+    LD E,A
+    LD A,(SOUNDDRV_ACTIVE_MASK)
+    AND E
+    LD (SOUNDDRV_ACTIVE_MASK),A
+    LD A,(SOUNDDRV_TMP_FLAG)
+    OR A
+    JR Z,SOUNDDRV_INITWK_CONST
+    LD A,C
+    CPL
+    LD E,A
+    LD A,(SOUNDDRV_SFX_MASK)
+    AND E
+    LD (SOUNDDRV_SFX_MASK),A
 
-    LD DE,16
+SOUNDDRV_INITWK_CONST:
+    ; ミキシング初期値 %11 (Tone/NoiseともOFF) をR7のビット位置にシフトして保持
+    ; bit7にはSFXフラグを入れる
+    LD A,C
+    ADD A,A
+    ADD A,A
+    ADD A,A                         ; Noiseビット位置
+    OR C                            ; Toneビット位置
+    LD E,A
+    LD A,(SOUNDDRV_TMP_FLAG)
+    OR E
+    LD (IX+9),A
+
+    ; PSGレジスタ番号を事前計算して保持
+    LD A,3
+    SUB B                           ; A = チャンネル番号 (0-2)
+    LD E,A
+    ADD A,A
+    LD (IX+11),A                    ; トーンレジスタ番号 (0/2/4)
+    LD A,E
+    ADD A,8
+    LD (IX+12),A                    ; ボリュームレジスタ番号 (8/9/10)
+    LD (IX+13),C                    ; チャンネルマスク
+
+    LD DE,SOUNDDRV_WORK_DATASIZE
     ADD IX,DE
-
-    DJNZ SOUNDDRV_INITWK_L1
-
+    SLA C
+    DEC B
+    JP NZ,SOUNDDRV_INITWK_L1
     RET
 
 
@@ -244,37 +311,35 @@ SOUNDDRV_STOP:
     PUSH IY
 
     LD A,(SOUNDDRV_STATE)
-    AND SOUNDDRV_STATE_PAUSE        ; サウンドドライバの状態を停止にする
-                                    ; 一時停止状態は保持するため、2とのANDを取る
-                                    ; - 0 AND 2 -> 0
-                                    ; - 1 AND 2 -> 0
-                                    ; - 2 AND 2 -> 2
-                                    ; - 3 AND 2 -> 2
+    AND SOUNDDRV_STATE_PAUSE        ; 一時停止状態は保持する
     LD (SOUNDDRV_STATE),A
 
-    ; ■全PSGチャンネルのボリュームを0にする
+    ; ■全PSGチャンネルのボリュームを0にする (従来版と同じくR10,R9,R8の順)
     LD B,3
 SOUNDDRV_STOP_L1:
-    LD E,0                          ; E <- データ(ボリューム)
-    LD A,B                          ; A <- トラック番号
-    ADD A,7                         ; PSGレジスタ8〜10に指定するため+7
-;	CALL WRTPSG		                ; BIOS WRTPSG  PSGレジスタへデータを書き込み
-    CALL $0093                      ; BIOS WRTPSG  PSGレジスタへデータを書き込み
+    LD A,B
+    ADD A,7
+    OUT ($A0),A
+    XOR A
+    OUT ($A1),A
     DJNZ SOUNDDRV_STOP_L1
 
-    ; ■全トラックのワークをクリア
-    LD B,7                          ; BGMワークエリア＋SFXワークエリア(ダミー含む)
+    ; ■全トラックのウェイトをクリア (0=未登録)
+    LD HL,SOUNDDRV_BGMWK
+    LD B,6
+    LD DE,SOUNDDRV_WORK_DATASIZE
 SOUNDDRV_STOP_L2:
-    LD A,B
-    SUB 1                           ; トラック番号は0〜なので-1する
-    CALL SOUNDDRV_GETWKADDR
-    PUSH HL
-    POP IX
-    LD (IX),$00                     ; ウェイトカウンタクリア
-    LD (IX+3),$00                   ; トラックデータの先頭アドレスクリア
-    LD (IX+4),$00
-    LD (IX+15),$00                  ; プライオリティクリア
+    LD (HL),0
+    ADD HL,DE
     DJNZ SOUNDDRV_STOP_L2
+
+    XOR A
+    LD (SOUNDDRV_ACTIVE_MASK),A
+    LD (SOUNDDRV_SFX_MASK),A
+    LD (SOUNDDRV_BGM_PRI),A
+    LD (SOUNDDRV_SFX_PRI),A
+    INC A
+    LD (SOUNDDRV_MIX_DIRTY),A
 
     POP IY
     POP IX
@@ -283,7 +348,6 @@ SOUNDDRV_STOP_L2:
     POP BC
     POP AF
     EI
-
     RET
 
 ; ====================================================================================================
@@ -292,28 +356,17 @@ SOUNDDRV_STOP_L2:
 SOUNDDRV_PAUSE:
     DI
     PUSH AF
-;    PUSH BC
-;    PUSH DE
-;    PUSH HL
-;    PUSH IX
-;    PUSH IY
 
     LD A,(SOUNDDRV_STATE)
     CP SOUNDDRV_STATE_PAUSE
-    JP NC,SOUNDDRV_RESUME_EXIT      ; 一時停止状態であれば抜ける
+    JR NC,SOUNDDRV_PAUSE_EXIT       ; 一時停止状態であれば抜ける
 
-    XOR SOUNDDRV_STATE_PAUSE        ; 一時停止状態にする
+    XOR SOUNDDRV_STATE_PAUSE
     LD (SOUNDDRV_STATE),A
 
 SOUNDDRV_PAUSE_EXIT:
-;    POP IY
-;    POP IX
-;    POP HL
-;    POP DE
-;    POP BC
     POP AF
     EI
-
     RET
 
 ; ====================================================================================================
@@ -322,556 +375,486 @@ SOUNDDRV_PAUSE_EXIT:
 SOUNDDRV_RESUME:
     DI
     PUSH AF
-;    PUSH BC
-;    PUSH DE
-;    PUSH HL
-;    PUSH IX
-;    PUSH IY
 
     LD A,(SOUNDDRV_STATE)
     CP SOUNDDRV_STATE_PAUSE
-    JP C,SOUNDDRV_RESUME_EXIT       ; 一時停止状態でなければ抜ける
+    JR C,SOUNDDRV_RESUME_EXIT       ; 一時停止状態でなければ抜ける
 
-    XOR SOUNDDRV_STATE_PAUSE        ; 一時停止状態を解除する
+    XOR SOUNDDRV_STATE_PAUSE
     LD (SOUNDDRV_STATE),A
 
-    LD B,3
-SOUNDDRV_RESUME_L1:
-    LD A,B                          ; A <- B(ループカウンタ：1〜3)
-    DEC A
-    CALL SOUNDDRV_GETWKADDR         ; HL <- 対応するBGMトラックのワークエリアアドレス
-    PUSH HL                         ; IX <- HL(最後なのでIXは壊してもOK)
-    POP IX
-
-    CALL SOUNDDRV_SETPSG_NOISETONE  ; ノイズトーン(PSGレジスタ6)設定
-;    CALL SOUNDDRV_SETPSG_VOLUME     ; ボリューム(PSGレジスタ8～10)設定
-;    CALL SOUNDDRV_SETPSG_TONE       ; トーン(PSGレジスタ0～5)設定
-    DJNZ SOUNDDRV_RESUME_L1
+    ; ノイズトーンをBGMトラック2,1,0の順に復元する (従来版と同じ順序・値)
+    LD A,6
+    OUT ($A0),A
+    LD A,(SOUNDDRV_BGMWK+32+10)
+    OUT ($A1),A
+    LD A,6
+    OUT ($A0),A
+    LD A,(SOUNDDRV_BGMWK+16+10)
+    OUT ($A1),A
+    LD A,6
+    OUT ($A0),A
+    LD A,(SOUNDDRV_BGMWK+10)
+    OUT ($A1),A
 
 SOUNDDRV_RESUME_EXIT:
-;    POP IY
-;    POP IX
-;    POP HL
-;    POP DE
-;    POP BC
     POP AF
     EI
-
     RET
 
 
 ; ====================================================================================================
 ; DRIVER EXECUTE
+; ウェイト確認をインライン展開し、ウェイトがゼロになったトラックだけ本体を呼ぶ。
 ; ====================================================================================================
 SOUNDDRV_EXEC:
-    ; ■サウンドドライバのステータス判定
-    LD A,(SOUNDDRV_STATE)           ; A <- サウンドドライバの状態
+    LD A,(SOUNDDRV_STATE)
     OR A
-    JP Z,SOUNDDRV_EXIT              ; ゼロ(停止)なら抜ける
+    JP Z,SOUNDDRV_EXIT              ; 停止中なら抜ける
     CP SOUNDDRV_STATE_PAUSE
-    JP NC,SOUNDDRV_ALLMUTE           ; 一時停止中の処理
+    JR NC,SOUNDDRV_EXEC_PAUSE       ; 一時停止中
 
-    ; ■各トラックの処理
-    XOR A
+    ; ■BGMトラック0 (ChA)
+    LD HL,SOUNDDRV_BGMWK
+    LD A,(HL)
+    OR A
+    JR Z,SOUNDDRV_EXEC_BGM0_SKIP
+    DEC (HL)
+    JR NZ,SOUNDDRV_EXEC_BGM0_SKIP
+    LD BC,$0001                     ; B=0:BGM / C=チャンネルマスク
     CALL SOUNDDRV_CHEXEC
-    LD A,1                          ; A <- 1(BGMトラック1=ChB)
-    CALL SOUNDDRV_CHEXEC
-    LD A,2                          ; A <- 2(BGMトラック2=ChC)
-    CALL SOUNDDRV_CHEXEC
-SOUNDDRV_EXEC_L1:
-    LD A,4                          ; A <- 4(SFXトラック0=ChA)
-    CALL SOUNDDRV_CHEXEC
-    LD A,5                          ; A <- 5(SFXトラック1=ChB)
-    CALL SOUNDDRV_CHEXEC
-    LD A,6                          ; A <- 6(SFXトラック2=ChC)
-    CALL SOUNDDRV_CHEXEC
+SOUNDDRV_EXEC_BGM0_SKIP:
 
-    ; ■チャンネル全体の処理
-    CALL SOUNDDRV_SETPSG_MIXING     ; ミキシング(PSGレジスタ7)設定処理
+    ; ■BGMトラック1 (ChB)
+    LD HL,SOUNDDRV_BGMWK+16
+    LD A,(HL)
+    OR A
+    JR Z,SOUNDDRV_EXEC_BGM1_SKIP
+    DEC (HL)
+    JR NZ,SOUNDDRV_EXEC_BGM1_SKIP
+    LD BC,$0002
+    CALL SOUNDDRV_CHEXEC
+SOUNDDRV_EXEC_BGM1_SKIP:
+
+    ; ■BGMトラック2 (ChC)
+    LD HL,SOUNDDRV_BGMWK+32
+    LD A,(HL)
+    OR A
+    JR Z,SOUNDDRV_EXEC_BGM2_SKIP
+    DEC (HL)
+    JR NZ,SOUNDDRV_EXEC_BGM2_SKIP
+    LD BC,$0004
+    CALL SOUNDDRV_CHEXEC
+SOUNDDRV_EXEC_BGM2_SKIP:
+
+SOUNDDRV_EXEC_SFX:
+    ; ■SFXトラック0 (ChA)
+    LD HL,SOUNDDRV_SFXWK
+    LD A,(HL)
+    OR A
+    JR Z,SOUNDDRV_EXEC_SFX0_SKIP
+    DEC (HL)
+    JR NZ,SOUNDDRV_EXEC_SFX0_SKIP
+    LD BC,$0101                     ; B=1:SFX / C=チャンネルマスク
+    CALL SOUNDDRV_CHEXEC
+SOUNDDRV_EXEC_SFX0_SKIP:
+
+    ; ■SFXトラック1 (ChB)
+    LD HL,SOUNDDRV_SFXWK+16
+    LD A,(HL)
+    OR A
+    JR Z,SOUNDDRV_EXEC_SFX1_SKIP
+    DEC (HL)
+    JR NZ,SOUNDDRV_EXEC_SFX1_SKIP
+    LD BC,$0102
+    CALL SOUNDDRV_CHEXEC
+SOUNDDRV_EXEC_SFX1_SKIP:
+
+    ; ■SFXトラック2 (ChC)
+    LD HL,SOUNDDRV_SFXWK+32
+    LD A,(HL)
+    OR A
+    JR Z,SOUNDDRV_EXEC_SFX2_SKIP
+    DEC (HL)
+    JR NZ,SOUNDDRV_EXEC_SFX2_SKIP
+    LD BC,$0104
+    CALL SOUNDDRV_CHEXEC
+SOUNDDRV_EXEC_SFX2_SKIP:
+
+    ; ■ミキシングは変化したフレームだけ再計算する
+    LD A,(SOUNDDRV_MIX_DIRTY)
+    OR A
+    CALL NZ,SOUNDDRV_SETPSG_MIXING
 
     ; ■全トラック終了チェック
-    ; BGM/SFX全トラックの先頭アドレスがゼロなら演奏中ビットを落とす
-    ; (ダミーワークも含めて7トラック分を走査する。ダミーは常にゼロ)
-    LD HL,SOUNDDRV_BGMWK+3          ; HL <- BGMトラック1の先頭アドレス位置
-    LD B,7                          ; BGM3 + ダミー1 + SFX3
-SOUNDDRV_EXEC_ENDCHK:
-    LD A,(HL)
-    INC HL
-    OR (HL)
-    JR NZ,SOUNDDRV_EXIT             ; まだ演奏中のトラックがある
-    LD DE,15
-    ADD HL,DE                       ; 次のトラックの先頭アドレス位置へ
-    DJNZ SOUNDDRV_EXEC_ENDCHK
+    LD A,(SOUNDDRV_ACTIVE_MASK)
+    OR A
+    JR NZ,SOUNDDRV_EXIT
     LD A,(SOUNDDRV_STATE)
-    AND ~SOUNDDRV_STATE_PLAY        ; 演奏中ビットのみクリア(一時停止ビットは保持)
+    AND ~SOUNDDRV_STATE_PLAY        ; 演奏中ビットのみクリア (一時停止ビットは保持)
     LD (SOUNDDRV_STATE),A
 
 SOUNDDRV_EXIT:
-;    RET
     JP SOUNDDRV_H_TIMI_BACKUP
 
 ; ----------------------------------------------------------------------------------------------------
-; 一時停止中の処理
-; チャンネル1〜3のボリュームをゼロにする
+; 一時停止中: 全チャンネルをミュートし、SFXトラックだけ進める (従来版と同じ挙動)
 ; ----------------------------------------------------------------------------------------------------
-SOUNDDRV_ALLMUTE:
-    XOR A
-    LD E,A                          ; E = 書き込むデータ(ボリュームゼロ)
+SOUNDDRV_EXEC_PAUSE:
     LD A,8
-;	CALL WRTPSG		                ; BIOS WRTPSG  PSGレジスタへデータを書き込み
-    CALL $0093                      ; BIOS WRTPSG  PSGレジスタへデータを書き込み
+    OUT ($A0),A
+    XOR A
+    OUT ($A1),A
     LD A,9
-;	CALL WRTPSG		                ; BIOS WRTPSG  PSGレジスタへデータを書き込み
-    CALL $0093                      ; BIOS WRTPSG  PSGレジスタへデータを書き込み
+    OUT ($A0),A
+    XOR A
+    OUT ($A1),A
     LD A,10
-;	CALL WRTPSG		                ; BIOS WRTPSG  PSGレジスタへデータを書き込み
-    CALL $0093                      ; BIOS WRTPSG  PSGレジスタへデータを書き込み
-;    JP SOUNDDRV_EXIT
-    JP SOUNDDRV_EXEC_L1
+    OUT ($A0),A
+    XOR A
+    OUT ($A1),A
+    JR SOUNDDRV_EXEC_SFX
 
 ; ----------------------------------------------------------------------------------------------------
 ; トラックデータ再生処理
-; IN  : A  = トラック番号(0〜2,4〜6)
+; IN  : HL = トラックワーク先頭 (ウェイトはゼロになっている)
+;       B  = 0:BGM / 1:SFX
+;       C  = チャンネルマスク (%001/%010/%100)
+; 破壊: AF,DE,HL,IX (BCは保持する)
 ; ----------------------------------------------------------------------------------------------------
 SOUNDDRV_CHEXEC:
-    LD D,A                          ; A -> D (Dレジスタにトラック番号を退避)
+    PUSH HL
+    POP IX                          ; IX = ワーク先頭 (アンカー)
+    INC HL
+    LD E,(HL)                       ; DE = 次に読むシーケンスデータのアドレス
+    INC HL
+    LD D,(HL)
 
-    CALL SOUNDDRV_GETWKADDR         ; HL <-トラックワークエリアの先頭アドレスを取得
-    PUSH HL                         ; IX <- HL
-    POP IX
-    
-    ; ■トラックデータの先頭アドレスをチェック
-    LD A,(IX+3)
-    OR (IX+4)
-    RET Z                           ; トラックデータの先頭アドレス=ゼロ(未登録)なら抜ける    
+SOUNDDRV_CHEXEC_FETCH:
+    LD A,(DE)
+    INC DE
+    CP $FF
+    JP Z,SOUNDDRV_CHEXEC_END        ; データ終端
+    CP $FE
+    JR NZ,SOUNDDRV_CHEXEC_DISPATCH
+    ; ループ先頭に戻る。戻り先のバイトは終端判定せずに処理する (従来版と同じ)
+    LD E,(IX+3)
+    LD D,(IX+4)
+    LD A,(DE)
+    INC DE
 
-    ; ■発声中の音のウェイトカウンタを減算
-    DEC (IX)
-    RET NZ                          ; -1した結果がゼロでない場合は発声中なので抜ける
+SOUNDDRV_CHEXEC_DISPATCH:
+    CP 200
+    JR C,SOUNDDRV_CHEXEC_NOTE       ; 0-199: ノート (仕様上は0-95)
+    CP 216
+    JR C,SOUNDDRV_CHEXEC_VOLUME     ; 200-215: ボリューム
+    CP 219
+    JR C,SOUNDDRV_CHEXEC_CMD216     ; 216:ノイズ / 217:ミキシング / 218:デチューン
+    CP 253
+    JP Z,SOUNDDRV_CHEXEC_CMD253     ; 253: ループ開始位置
+    JR SOUNDDRV_CHEXEC_VOLUME       ; 219-252,254,255は従来版と同じくボリューム扱い
 
-SOUNDDRV_CHEXEC_L2:
-    ; ■対象チャンネルの曲データを取得
-    ;   発声が終了していたら、次のデータを取得する
-    CALL SOUNDDRV_GETNEXTNATA       ; A <- シーケンスデータ
-    JP Z,SOUNDDRV_CHEXEC_L3         ; ゼロフラグが立っている場合はL3へ
-                                    ; (取得したデータが終端の時はゼロフラグが立っている)
-
-SOUNDDRV_CHEXEC_L21:
-    ; ■コマンドによる分岐
-    CP 218                          ; データ=218(デチューン値)か
-    JP Z,SOUNDDRV_CHEXEC_CMD218     ; デチューン値設定処理へ
-
-    CP 217                          ; データ=217(ミキシング)か
-    JP Z,SOUNDDRV_CHEXEC_CMD217     ; ミキシング設定処理へ
-
-    CP 216                          ; データ=216(ノイズトーン)か
-    JP Z,SOUNDDRV_CHEXEC_CMD216     ; ノイズトーン設定処理へ
-
-    CP 253                          ; データ=253(ループ開始位置)か
-    JP Z,SOUNDDRV_CHEXEC_CMD253     ; ループ開始位置設定処理へ
-
-    CP 200                          ; データ=200〜(ボリューム)か
-    JP NC,SOUNDDRV_CHEXEC_CMD20X    ; ボリューム設定処理へ
-
- 
-    ; ■データ=0〜190(トーンデータ)のときの処理
-    ;   トーンテーブルから該当するデータを取得し、PSGレジスタ0〜5に設定する
-    ;   次のデータを取得して、ウェイトカウンタに設定する
-    LD B,0                          ; BC <- A(シーケンスデータ)
-    LD C,A    
-    LD HL,SOUNDDRV_TONETBL          ; HL <- トーンテーブルの先頭アドレス
-    ADD HL,BC                       ; トーンデータは2byteなのでインデックスx2とする
+; ----------------------------------------------------------------------------------------------------
+; ノート処理
+; ----------------------------------------------------------------------------------------------------
+SOUNDDRV_CHEXEC_NOTE:
+    PUSH BC
+    LD B,0
+    LD C,A
+    LD HL,SOUNDDRV_TONETBL
     ADD HL,BC
-
-    LD A,(HL)                       ; A <- トーンデータ(下位)
-    SUB (IX+5)                      ; デチューン値を減算
-    LD (IX+8),A                     ; トーンデータ(下位)をワークに保存
+    ADD HL,BC                       ; トーンデータは2byte
+    LD A,(HL)
+    SUB (IX+5)                      ; デチューン値を減算 (下位のみ、従来版と同じ)
+    LD (IX+6),A                     ; トーン下位
     INC HL
-    LD A,(HL)                       ; A <- トーンデータ(上位)
-    LD (IX+9),A                     ; トーンデータ(上位)をワークに保存
+    LD A,(HL)
+    LD (IX+7),A                     ; トーン上位
+    POP BC
 
+    ; BGMで、対応チャンネルのSFXが再生中ならトーンを設定しない
+    LD A,B
+    OR A
+    JR NZ,SOUNDDRV_CHEXEC_NOTE_WRITE
+    LD A,(SOUNDDRV_SFX_MASK)
+    AND C
+    JR NZ,SOUNDDRV_CHEXEC_NOTE_LEN
 
-    LD A,D                          ; A <- D(トラック番号)
-    CP 3
-    JR NC,SOUNDDRV_CHEXEC_L22       ; 1(=SFX)の場合はL22へ
+SOUNDDRV_CHEXEC_NOTE_WRITE:
+    LD A,(IX+11)                    ; トーンレジスタ番号
+    OUT ($A0),A
+    LD A,(IX+6)                     ; トーン下位
+    OUT ($A1),A
+    LD A,(IX+11)
+    INC A
+    OUT ($A0),A
+    LD A,(IX+7)                     ; トーン上位
+    OUT ($A1),A
 
-    ;   BGMトラックの時の処理
-    ;   SFXトラックのワークに設定されているSFXデータの先頭アドレスを調べる
-    ;   $0000でない場合はSFX再生中なので、トーンデータは設定せず、ウェイトカウンタの設定のみ行う
-    ADD A,4                         ; SFXトラックを調べるためにトラック番号に+4する
-    CALL SOUNDDRV_GETWKADDR         ; HLに対象トラックの先頭アドレスを取得
-
-    INC HL                          ; @ToDo:トラックデータの先頭アドレスを求めることが多いので、ワークの持ち方を見直したい(毎回21ステートかかってる)
-    INC HL
-    INC HL
-
-    LD A,(HL)                       ; 対象トラックの先頭アドレス=$0000か
-    INC HL
-    OR (HL)
-    JR NZ,SOUNDDRV_CHEXEC_L23       ; ゼロでない場合はSFX再生中なのでBGMのトーンは設定せずL24へ
-
-SOUNDDRV_CHEXEC_L22:
-    CALL SOUNDDRV_SETPSG_TONE       ; トーン(PSGレジスタ0～5)設定
-
-SOUNDDRV_CHEXEC_L23:
-    ; ■該当チャンネルのウェイトカウンタ設定
-    CALL SOUNDDRV_GETNEXTNATA       ; A <- シーケンスデータ
-    LD (IX),A                       ; ワークにウェイトカウンタを設定
-
+SOUNDDRV_CHEXEC_NOTE_LEN:
+    CALL SOUNDDRV_FETCH_PARAM       ; A = 音長
+    OR A
+    JR NZ,SOUNDDRV_CHEXEC_NOTE_LEN_OK
+    DEC A                           ; 音長0は仕様外。255として扱う
+SOUNDDRV_CHEXEC_NOTE_LEN_OK:
+    LD (IX+0),A                     ; ウェイトカウンタ
+    LD (IX+1),E                     ; シーケンスポインタを書き戻す
+    LD (IX+2),D
     RET
+
+; ----------------------------------------------------------------------------------------------------
+; コマンド: 200-215 (ボリューム)
+; ----------------------------------------------------------------------------------------------------
+SOUNDDRV_CHEXEC_VOLUME:
+    SUB 200
+    LD (IX+8),A                     ; ボリューム値をワークに保存
+
+    LD A,B
+    OR A
+    JR NZ,SOUNDDRV_CHEXEC_VOLUME_WRITE
+    LD A,(SOUNDDRV_SFX_MASK)
+    AND C
+    JP NZ,SOUNDDRV_CHEXEC_FETCH     ; SFX再生中はBGMのボリュームを設定しない
+
+SOUNDDRV_CHEXEC_VOLUME_WRITE:
+    LD A,(IX+12)                    ; ボリュームレジスタ番号
+    OUT ($A0),A
+    LD A,(IX+8)                     ; ボリューム値
+    OUT ($A1),A
+    JP SOUNDDRV_CHEXEC_FETCH
+
+; ----------------------------------------------------------------------------------------------------
+; コマンド: 216 (ノイズトーン) / 217 (ミキシング) / 218 (デチューン)
+; ----------------------------------------------------------------------------------------------------
+SOUNDDRV_CHEXEC_CMD216:
+    CP 216
+    JR Z,SOUNDDRV_CHEXEC_CMD216_DO
+    CP 217
+    JR Z,SOUNDDRV_CHEXEC_CMD217_DO
+    ; 218: デチューン
+    CALL SOUNDDRV_FETCH_PARAM
+    LD (IX+5),A
+    JP SOUNDDRV_CHEXEC_FETCH
+
+SOUNDDRV_CHEXEC_CMD216_DO:
+    CALL SOUNDDRV_FETCH_PARAM
+    LD (IX+10),A                    ; ノイズトーン値をワークに保存
+    LD H,A
+    LD A,6
+    OUT ($A0),A
+    LD A,H
+    OUT ($A1),A                     ; 従来版と同じくSFX再生中でも無条件に設定
+    JP SOUNDDRV_CHEXEC_FETCH
+
+SOUNDDRV_CHEXEC_CMD217_DO:
+    CALL SOUNDDRV_FETCH_PARAM       ; A = ミキシング値 (bit0=Tone,bit1=Noise, 1=OFF)
+    LD H,0
+    BIT 0,A
+    JR Z,SOUNDDRV_CHEXEC_CMD217_1
+    LD H,C                          ; Toneビット位置
+SOUNDDRV_CHEXEC_CMD217_1:
+    BIT 1,A
+    JR Z,SOUNDDRV_CHEXEC_CMD217_2
+    LD A,C
+    ADD A,A
+    ADD A,A
+    ADD A,A                         ; Noiseビット位置
+    OR H
+    LD H,A
+SOUNDDRV_CHEXEC_CMD217_2:
+    LD A,(IX+9)
+    AND $80                         ; SFXフラグを保持
+    OR H
+    LD (IX+9),A
+    LD A,1
+    LD (SOUNDDRV_MIX_DIRTY),A
+    JP SOUNDDRV_CHEXEC_FETCH
+
+; ----------------------------------------------------------------------------------------------------
+; コマンド: 253 (ループ開始位置)
+; ----------------------------------------------------------------------------------------------------
+SOUNDDRV_CHEXEC_CMD253:
+    LD (IX+3),E                     ; 現在のシーケンスポインタをループ先頭にする
+    LD (IX+4),D
+    JP SOUNDDRV_CHEXEC_FETCH
 
 ; ----------------------------------------------------------------------------------------------------
 ; データ終端処理
 ; ----------------------------------------------------------------------------------------------------
-SOUNDDRV_CHEXEC_L3:
-    ; ■現在のトラックがBGMかSFXかを判定する
-    LD A,D                          ; A <- D(トラック番号)
-    CP 3
-    JP NC,SOUNDDRV_CHEXEC_L4        ; 1(=SFXトラック)ならL4へ
+SOUNDDRV_CHEXEC_END:
+    LD A,1
+    LD (SOUNDDRV_MIX_DIRTY),A
+    LD A,B
+    OR A
+    JR NZ,SOUNDDRV_CHEXEC_END_SFX
 
-    ; ■BGMの再生が終了した場合
-    LD (IX+3),$00                   ; ワークエリアのトラックデータ先頭アドレスをゼロに初期化
-    LD (IX+4),$00
-    LD (IX+15),$00                  ; プライオリティをゼロに初期化
-
+    ; ■BGM終了: ACTIVE_MASKの対応ビットを落とす
+    LD A,C
+    CPL
+    LD H,A
+    LD A,(SOUNDDRV_ACTIVE_MASK)
+    AND H
+    LD (SOUNDDRV_ACTIVE_MASK),A
+    LD A,C
+    CP %00000001
+    RET NZ
+    XOR A                           ; トラック0終了でBGM優先度をクリア (従来版と同じ)
+    LD (SOUNDDRV_BGM_PRI),A
     RET
 
-SOUNDDRV_CHEXEC_L4:
-    ; ■SFXの再生が終了した場合は、対象BGMトラックの状態を復元
-    LD (IX+3),$00                   ; ワークエリアのトラックデータ先頭アドレスをゼロに初期化
-    LD (IX+4),$00
-    LD (IX+15),$00                  ; プライオリティをゼロに初期化
+SOUNDDRV_CHEXEC_END_SFX:
+    ; ■SFX終了: ACTIVE_MASK / SFX_MASKの対応ビットを落とす
+    LD A,C
+    ADD A,A
+    ADD A,A
+    ADD A,A
+    CPL
+    LD H,A
+    LD A,(SOUNDDRV_ACTIVE_MASK)
+    AND H
+    LD (SOUNDDRV_ACTIVE_MASK),A
+    LD A,C
+    CPL
+    LD H,A
+    LD A,(SOUNDDRV_SFX_MASK)
+    AND H
+    LD (SOUNDDRV_SFX_MASK),A
+    LD A,C
+    CP %00000001
+    JR NZ,SOUNDDRV_CHEXEC_END_RESTORE
+    XOR A                           ; トラック0終了でSFX優先度をクリア (従来版と同じ)
+    LD (SOUNDDRV_SFX_PRI),A
 
-    LD A,D                          ; A <- D(トラック番号)
-    AND %00000011                   ; トラック番号をチャンネル番号(0〜2)に変換
-    CALL SOUNDDRV_GETWKADDR         ; HL <- 対応するBGMトラックのワークエリアアドレス
-    PUSH HL                         ; IX <- HL(最後なのでIXは壊してもOK)
-    POP IX
-
+SOUNDDRV_CHEXEC_END_RESTORE:
+    ; 一時停止中は復元しない (従来版と同じ)
     LD A,(SOUNDDRV_STATE)
     AND SOUNDDRV_STATE_PAUSE
     RET NZ
 
-    CALL SOUNDDRV_SETPSG_NOISETONE  ; ノイズトーン(PSGレジスタ6)設定
-    CALL SOUNDDRV_SETPSG_VOLUME     ; ボリューム(PSGレジスタ8～10)設定
-    CALL SOUNDDRV_SETPSG_TONE       ; トーン(PSGレジスタ0～5)設定
-
-;SOUNDDRV_CHEXEC_EXIT:
-    RET
-
-; ----------------------------------------------------------------------------------------------------
-; コマンド：200〜215（ボリューム）設定
-; ----------------------------------------------------------------------------------------------------
-SOUNDDRV_CHEXEC_CMD20X:
-    ; ■ボリューム設定処理
-    ;   コマンドデータ-200がボリューム値になるため、計算してワークエリアに設定する
-    ;   そして次のシーケンスデータの処理を行う
-    SUB 200                         ; A=A-200(0〜15のボリューム値にする)
-    LD (IX+7),A                     ; ボリューム値をワークに保存
-
-    LD A,D                          ; A <- D(トラック番号)
-
-    ; ■現在のトラックがBGMかSFXかを判定する
-    CP 3
-    JP NC,SOUNDDRV_CHEXEC_CMD20X_L1 ; 1(=SFXトラック)ならL1へ
-
-    ADD A,4                         ; SFXトラックを調べるためにトラック番号にA=A+4する
-    CALL SOUNDDRV_GETWKADDR         ; HLに対象トラックの先頭アドレスを取得
-
-    INC HL                          ; @ToDo:トラックデータの先頭アドレスを求めることが多いので、ワークの持ち方を見直したい(毎回21ステートかかってる)
-    INC HL
-    INC HL
-
-    LD A,(HL)
-    INC HL
-    OR (HL)                         ; 対象トラックの先頭アドレス=$0000か
-    JR NZ,SOUNDDRV_CHEXEC_CMD20X_L2 ; ゼロでない場合はSFX再生中なのでCMD20X_1へ
-
-SOUNDDRV_CHEXEC_CMD20X_L1:
-    CALL SOUNDDRV_SETPSG_VOLUME     ; PSGレジスタ8～10設定
-
-SOUNDDRV_CHEXEC_CMD20X_L2:
-    JP SOUNDDRV_CHEXEC_L2
-
-; ----------------------------------------------------------------------------------------------------
-; コマンド：217（ミキシング値）設定
-;   次のシーケンスデータを取得して、ワークエリアに設定すると同時にPSGレジスタ7に設定する
-;   そして次のシーケンスデータの処理を行う
-; ----------------------------------------------------------------------------------------------------
-SOUNDDRV_CHEXEC_CMD217:
-    CALL SOUNDDRV_GETNEXTNATA       ; A <- シーケンスデータ(ミキシング値)
-    LD (IX+6),A
-
-    JP SOUNDDRV_CHEXEC_L2
-
-; ----------------------------------------------------------------------------------------------------
-; コマンド：216（ノイズトーン値）設定
-;   次のシーケンスデータを取得して、ワークエリアに設定する
-;   そして次のシーケンスデータの処理を行う
-; ----------------------------------------------------------------------------------------------------
-SOUNDDRV_CHEXEC_CMD216:
-    CALL SOUNDDRV_GETNEXTNATA       ; A <- シーケンスデータ(ノイズトーン値)
-    LD (IX+10),A                    ; ノイズトーン値をワークに保存
-    CALL SOUNDDRV_SETPSG_NOISETONE  ; ノイズトーン(PSGレジスタ6)設定
-
-    JP SOUNDDRV_CHEXEC_L2
-
-; ----------------------------------------------------------------------------------------------------
-; コマンド：218（デチューン値）設定
-;   次のシーケンスデータを取得して、ワークエリアに設定する
-;   そして次のシーケンスデータの処理を行う
-; ----------------------------------------------------------------------------------------------------
-SOUNDDRV_CHEXEC_CMD218:
-    CALL SOUNDDRV_GETNEXTNATA       ; A <- シーケンスデータ(デチューン値)
-    LD (IX+5),A
-
-    JP SOUNDDRV_CHEXEC_L2
-
-; ----------------------------------------------------------------------------------------------------
-; コマンド：253（ループ開始位置）設定
-;   現在のアドレス+1をワークに設定する
-;   そして次のシーケンスデータの処理を行う
-; ----------------------------------------------------------------------------------------------------
-SOUNDDRV_CHEXEC_CMD253:
-    LD C,(IX+1)                     ; BC <- この時点で次のシーケンスデータのアドレスが設定されている
-    LD B,(IX+2)
-    
-    LD (IX+3),C                     ; トラックデータの先頭アドレスを書き換える
-    LD (IX+4),B
-
-    JP SOUNDDRV_CHEXEC_L2
-
-; ----------------------------------------------------------------------------------------------------
-; トーン(PSGレジスタ0〜5)設定
-;   チャンネルA:PSGレジスタ0,1
-;   チャンネルB:PSGレジスタ2,3
-;   チャンネルC:PSGレジスタ4,5
-;   現在のワークの設定値からPSGレジスタ0～5の設定値を求め、WRTPSGを実行する
-; IN  : D = トラック番号
-;       IX = 対象トラックのワークエリア先頭アドレス
-; ----------------------------------------------------------------------------------------------------
-SOUNDDRV_SETPSG_TONE:
-    LD A,D                          ; A <- Dレジスタに退避した値(トラック番号)
-    AND %00000011                   ; 下位2ビットをチャンネル番号とする
-    ADD A,A                         ; PSGレジスタ番号=0/2/4(下位8ビット)
-    LD E,(IX+8)                     ; E <- ワークのトーン(下位)
-;	CALL WRTPSG		                ; BIOS WRTPSG  PSGレジスタへデータを書き込み
-    CALL $0093                      ; BIOS WRTPSG  PSGレジスタへデータを書き込み
-
-    INC A                           ; PSGレジスタ番号=1/3/5(上位4ビット)
-    LD E,(IX+9)                     ; E <- ワークのトーン(上位)
-;	CALL WRTPSG		                ; BIOS WRTPSG  PSGレジスタへデータを書き込み
-    CALL $0093                      ; BIOS WRTPSG  PSGレジスタへデータを書き込み
-
-    RET
-
-; ----------------------------------------------------------------------------------------------------
-; ノイズトーン(PSGレジスタ6)設定処理
-;   全チャンネル共通
-;   現在のワークの設定値からPSGレジスタ6の設定値を求め、WRTPSGを実行する
-; IN  : IX = 対象トラックのワークエリア先頭アドレス
-; ----------------------------------------------------------------------------------------------------
-SOUNDDRV_SETPSG_NOISETONE:
-    LD E,(IX+10)
+    ; 対応するBGMトラックの状態を復元する (SFXワークの48byte手前がBGMワーク)
+    LD DE,-48
+    ADD IX,DE
     LD A,6
-;	CALL WRTPSG		                ; BIOS WRTPSG  PSGレジスタへデータを書き込み
-    CALL $0093                      ; BIOS WRTPSG  PSGレジスタへデータを書き込み
-
+    OUT ($A0),A
+    LD A,(IX+10)                    ; ノイズトーン
+    OUT ($A1),A
+    LD A,(IX+12)                    ; ボリュームレジスタ番号
+    OUT ($A0),A
+    LD A,(IX+8)                     ; ボリューム
+    OUT ($A1),A
+    LD A,(IX+11)                    ; トーンレジスタ番号
+    OUT ($A0),A
+    LD A,(IX+6)                     ; トーン下位
+    OUT ($A1),A
+    LD A,(IX+11)
+    INC A
+    OUT ($A0),A
+    LD A,(IX+7)                     ; トーン上位
+    OUT ($A1),A
     RET
 
 ; ----------------------------------------------------------------------------------------------------
-; ボリューム(PSGレジスタ8〜10)設定処理
-;   チャンネルA:PSGレジスタ8
-;   チャンネルB:PSGレジスタ9
-;   チャンネルC:PSGレジスタ10
-;   現在のワークの設定値からPSGレジスタ8～10の設定値を求め、WRTPSGを実行する
-; IN  : D = トラック番号
-;       IX = 対象トラックのワークエリア先頭アドレス
+; コマンドパラメータ/音長の取得
+; IN  : DE = シーケンスポインタ, IX = ワーク先頭
+; OUT : A = データ, DE = 次のシーケンスポインタ
+;       $FFの場合はポインタを進めずに$FFを返す (従来版のGETNEXTDATAと同じ)
+;       $FEの場合はループ先頭のバイトを返す
+; 破壊: AF,DE (BC,HL,IXは保持)
 ; ----------------------------------------------------------------------------------------------------
-SOUNDDRV_SETPSG_VOLUME:
-    LD A,D                          ; A <- トラック番号(0〜2, 4〜6)
-    AND %00000011                   ; 下位2ビットをチャンネル番号とする
-    ADD A,8                         ; PSGレジスタ8〜10に指定するため+8
-    LD E,(IX+7)
-;	CALL WRTPSG		                ; BIOS WRTPSG  PSGレジスタへデータを書き込み
-    CALL $0093                      ; BIOS WRTPSG  PSGレジスタへデータを書き込み
-
+SOUNDDRV_FETCH_PARAM:
+    LD A,(DE)
+    CP $FF
+    RET Z
+    INC DE
+    CP $FE
+    RET NZ
+    LD E,(IX+3)
+    LD D,(IX+4)
+    LD A,(DE)
+    INC DE
     RET
 
 ; ----------------------------------------------------------------------------------------------------
-; ミキシング(PSGレジスタ7)設定処理
-;   全チャンネル共通
-;   現在のワークの設定値からPSGレジスタ7の設定値を求め、WRTPSGを実行する
-;   レジスタ7への設定値は以下となる(0=On,1=Off)
-;     xx000000
-;       |||||bit0:ChA Tone
-;       ||||bit1:ChB Tone
-;       |||bit2:ChC Tone
-;       ||bit3:ChA Noise
-;       |bit4:ChB Noise
-;       bit5:ChC Noise
-;   各トラックのワークには以下で設定
-;     00
-;     |bit0:Tone
-;     bit1:Noise
+; ミキシング (PSGレジスタ7) 設定処理。変化があったフレームだけ呼ばれる。
+; チャンネルごとに、SFX再生中ならSFX、そうでなければBGM、どちらもなければOFF。
+; ワークのミキシング値はR7のビット位置にシフト済みなのでORするだけ。
 ; ----------------------------------------------------------------------------------------------------
 SOUNDDRV_SETPSG_MIXING:
-    LD B,3                          ; ループ回数
-
-    XOR A
-    LD (SOUNDDRV_WK_MIXING_TONE),A  ; A -> PSGレジスタ7のWK(bit0〜2:Tone設定用)初期化
-    LD (SOUNDDRV_WK_MIXING_NOISE),A ; A -> PSGレジスタ7のWK(bit3〜5:Noise設定用)初期化
-
-SOUNDDRV_SETPSG_MIXING_L1:
-    ; ■各トラックのミキシング値のアドレスを設定する
-    ;   Ch2,1,0の順に処理する
-    ;   SFXトラックのトラックデータ先頭アドレスを求める
-    LD A,B                          ; A <- B(1〜3)
-    ADD A,3                         ; Aに+3して、トラック番号4〜6(SFXトラック1〜3)とする
-    CALL SOUNDDRV_GETWKADDR         ; HL <- SFXワークエリアの先頭アドレス
-    INC HL                          ; @ToDo:トラックデータの先頭アドレスを求めることが多いので、ワークの持ち方を見直したい(毎回21ステートかかってる)
-    INC HL
-    INC HL
-
-    ;   SFXトラックのトラックデータ先頭アドレスを判定
-    LD A,(HL)                       ; トラックデータの先頭アドレスが$0000か
-    INC HL
-    OR (HL)
-    JR NZ,SOUNDDRV_SETPSG_MIXING_L2     ; ゼロでないならSFXトラックが設定されているので、次の処理へ
-
-    ;   BGMトラックのトラックデータ先頭アドレスを求める
-    LD A,B                          ; A <- B(1〜3)
-    SUB 1                           ; Aを-1して、トラック番号0〜2とする
-    CALL SOUNDDRV_GETWKADDR         ; HL <- BGMワークエリアの先頭アドレス
-    INC HL                          ; @ToDo:トラックデータの先頭アドレスを求めることが多いので、ワークの持ち方を見直したい(毎回21ステートかかってる)
-    INC HL
-    INC HL
-
-    ;   BGMトラックのトラックデータ先頭アドレスを判定
-    LD A,(HL)                       ; トラックデータの先頭アドレスが$0000か
-    INC HL
-    OR (HL)
-    JR NZ,SOUNDDRV_SETPSG_MIXING_L2     ; ゼロでないならBGMトラックが設定されているので、次の処理をスキップ
-
-    ; BGMもSFXも未設定の場合は、ミキシング値を%11(Noise,Tone=Off)にする
-    LD D,%11
-    JR SOUNDDRV_SETPSG_MIXING_L3
-
-SOUNDDRV_SETPSG_MIXING_L2:
-    ; ■各トラックのミキシング値を取得してワークに設定する
-    INC HL
-    INC HL
-    LD D,(HL)                       ; D <- 対象トラックのミキシング値
-
-SOUNDDRV_SETPSG_MIXING_L3:
-    ;   Toneのミキシング値
-    SRL D                           ; Dレジスタを1ビット右シフト 元の値のbit0→キャリーフラグ
-    LD A,(SOUNDDRV_WK_MIXING_TONE)  ; A <- PSGレジスタ7のWK(bit0〜2:Tone設定用)
-    RLA                             ; Aレジスタを1ビット左ローテート bit0←キャリーフラグ
-    LD (SOUNDDRV_WK_MIXING_TONE),A  ; A -> PSGレジスタ7のWK(bit0〜2:Tone設定用)
-
-    ;   Noiseのミキシング値
-    SRL D                           ; Dレジスタを1ビット右シフト 元の値のbit1→キャリーフラグ
-    LD A,(SOUNDDRV_WK_MIXING_NOISE) ; A <- PSGレジスタ7のWK(bit3〜5:Noise設定用)
-    RLA                             ; Aレジスタを1ビット左ローテート bit0←キャリーフラグ
-    LD (SOUNDDRV_WK_MIXING_NOISE),A ; A -> PSGレジスタ7のWK(bit3〜5:Noise設定用)
-
-    DJNZ SOUNDDRV_SETPSG_MIXING_L1
-
-    ; ■レジスタ7に設定する値を求める
-    LD A,(SOUNDDRV_WK_MIXING_TONE)  ; A <- PSGレジスタ7のWK(bit0〜2:Tone設定用)
-    LD E,A                          ; E <- A
-
-    LD A,(SOUNDDRV_WK_MIXING_NOISE) ; A <- PSGレジスタ7のWK(bit0〜2:Tone設定用)
-    SLA A                           ; 左3bitシフト → bit2〜0のデータをbit5〜3に移動する
-    SLA A
-    SLA A
-    OR E                            ; Toneの値を加算
-    OR %10000000                    ; bit7〜6を設定
+    ; ChA
+    LD A,(SOUNDDRV_SFX_MASK)
+    AND %00000001
+    JR NZ,SOUNDDRV_SETPSG_MIXING_SFX0
+    LD A,(SOUNDDRV_ACTIVE_MASK)
+    AND %00000001
+    JR Z,SOUNDDRV_SETPSG_MIXING_OFF0
+    LD A,(SOUNDDRV_BGMWK+9)
+    JR SOUNDDRV_SETPSG_MIXING_HAVE0
+SOUNDDRV_SETPSG_MIXING_SFX0:
+    LD A,(SOUNDDRV_SFXWK+9)
+    JR SOUNDDRV_SETPSG_MIXING_HAVE0
+SOUNDDRV_SETPSG_MIXING_OFF0:
+    LD A,%00001001
+SOUNDDRV_SETPSG_MIXING_HAVE0:
+    AND %00111111
     LD E,A
+
+    ; ChB
+    LD A,(SOUNDDRV_SFX_MASK)
+    AND %00000010
+    JR NZ,SOUNDDRV_SETPSG_MIXING_SFX1
+    LD A,(SOUNDDRV_ACTIVE_MASK)
+    AND %00000010
+    JR Z,SOUNDDRV_SETPSG_MIXING_OFF1
+    LD A,(SOUNDDRV_BGMWK+16+9)
+    JR SOUNDDRV_SETPSG_MIXING_HAVE1
+SOUNDDRV_SETPSG_MIXING_SFX1:
+    LD A,(SOUNDDRV_SFXWK+16+9)
+    JR SOUNDDRV_SETPSG_MIXING_HAVE1
+SOUNDDRV_SETPSG_MIXING_OFF1:
+    LD A,%00010010
+SOUNDDRV_SETPSG_MIXING_HAVE1:
+    AND %00111111
+    OR E
+    LD E,A
+
+    ; ChC
+    LD A,(SOUNDDRV_SFX_MASK)
+    AND %00000100
+    JR NZ,SOUNDDRV_SETPSG_MIXING_SFX2
+    LD A,(SOUNDDRV_ACTIVE_MASK)
+    AND %00000100
+    JR Z,SOUNDDRV_SETPSG_MIXING_OFF2
+    LD A,(SOUNDDRV_BGMWK+32+9)
+    JR SOUNDDRV_SETPSG_MIXING_HAVE2
+SOUNDDRV_SETPSG_MIXING_SFX2:
+    LD A,(SOUNDDRV_SFXWK+32+9)
+    JR SOUNDDRV_SETPSG_MIXING_HAVE2
+SOUNDDRV_SETPSG_MIXING_OFF2:
+    LD A,%00100100
+SOUNDDRV_SETPSG_MIXING_HAVE2:
+    AND %00111111
+    OR E
+    OR %10000000                    ; bit7=1, bit6=0 (ジョイスティックポート方向)
+    LD H,A
     LD A,7
-;	CALL WRTPSG		                ; BIOS WRTPSG  PSGレジスタへデータを書き込み
-    CALL $0093                      ; BIOS WRTPSG  PSGレジスタへデータを書き込み
-
-    RET
-
-; ----------------------------------------------------------------------------------------------------
-; 次に読むトラックデータのアドレスからデータを取得する
-; 同時に、トラックデータの取得アドレスも更新する
-; データが終端(=$FF)の場合は、トラックデータの取得アドレスを先頭アドレスに戻す
-; IN  : IX = トラックワークエリアの先頭アドレス
-; OUT : A = トラックデータ
-; ----------------------------------------------------------------------------------------------------
-SOUNDDRV_GETNEXTNATA:
-    ; ■トラックデータを取得
-    LD C,(IX+1)                     ; BC <- トラックデータの取得アドレス
-    LD B,(IX+2)
-    LD A,(BC)                       ; A <- 曲データ
-
-    ; ■終端判定
-    CP $FF                          ; データ=$FFか
-    RET Z                           ; 終端の場合はそのまま処理終了
-
-    ; ■ループ判定
-    CP $FE                          ; データ=$FEか
-    JR NZ,SOUNDDRV_GETNEXTNATA_L2   ; $FEでなければL2へ
-
-    ; ■トラックデータをループ先頭に戻す
-    INC A                           ; ゼロフラグをクリアする
-                                    ; (Aレジスタに無条件に1を加算、ここに来る前提でAは$FF未満なのでゼロフラグは必ずOFFになる)
-    LD C,(IX+3)                     ; BC <- トラックデータの先頭アドレス
-    LD B,(IX+4)
-    LD A,(BC)                       ; Aレジスタにトラックデータを読み直す
-
-SOUNDDRV_GETNEXTNATA_L2:
-    ; ■次に読むトラックデータのアドレスを+1して保存
-    INC BC
-    LD (IX+1),C                     ; BC -> 次に読むトラックデータのアドレス
-    LD (IX+2),B
-
-    RET
-
-; ----------------------------------------------------------------------------------------------------
-; BGM/SFXワークエリアのアドレスを求める
-; IN  : A = トラック番号(0〜2,4〜6)
-; OUT : HL = 対象トラックのワークエリア先頭アドレス
-; ----------------------------------------------------------------------------------------------------
-SOUNDDRV_GETWKADDR:
-    PUSH BC
-    LD HL,SOUNDDRV_BGMWK            ; HL <- BGMワークエリアの先頭アドレス
-
-    OR A                            ; ゼロか
-    JR Z,SOUNDDRV_GETWKADDR_L1      ; ゼロなら計算不要なのでL2へ
-
-    SLA A                           ; A=A*16(ワークエリアのサイズ)
-    SLA A
-    SLA A
-    SLA A
-
-SOUNDDRV_GETWKADDR_L1:
-    LD B,0
-    LD C,A
-    ADD HL,BC                       ; HL <- 対象トラックのワークエリアのアドレス
-
-    POP BC
+    OUT ($A0),A
+    LD A,H
+    OUT ($A1),A
+    XOR A
+    LD (SOUNDDRV_MIX_DIRTY),A
     RET
 
 
 ; ====================================================================================================
 ; 定数エリア
-; romに格納される
 ; ====================================================================================================
 SECTION rodata_user
 
-; ■BIOSアドレス定義
-;INCLUDE "include/msxbios.inc"
+SOUNDDRV_STATE_STOP:    EQU 0
+SOUNDDRV_STATE_PLAY:    EQU 1
+SOUNDDRV_STATE_PAUSE:   EQU 2
 
-SOUNDDRV_STATE_STOP:    EQU 0       ; サウンドドライバ状態：停止
-SOUNDDRV_STATE_PLAY:    EQU 1       ; サウンドドライバ状態：演奏中
-SOUNDDRV_STATE_PAUSE:   EQU 2       ; サウンドドライバ状態：一時停止
-
-SOUNDDRV_WORK_DATASIZE: EQU 16      ; サウンドドライバ1chのワークエリアサイズ
-
+SOUNDDRV_WORK_DATASIZE: EQU 16      ; 1トラックのワークエリアサイズ
 
 ; ----------------------------------------------------------------------------------------------------
 ; トーンテーブル
@@ -890,145 +873,48 @@ SOUNDDRV_TONETBL:
 
 ; ====================================================================================================
 ; ワークエリア
-; プログラム起動時にcrtでゼロでramに設定される 
+; トラックワーク (16byte) のレイアウト:
+;   +0  ウェイトカウンタ (0=未登録/終了)
+;   +1  次に読むシーケンスデータのアドレス
+;   +3  ループ先頭アドレス
+;   +5  デチューン
+;   +6  トーン下位
+;   +7  トーン上位
+;   +8  ボリューム
+;   +9  ミキシング (R7ビット位置にシフト済み) + bit7:SFXフラグ
+;   +10 ノイズトーン
+;   +11 トーンレジスタ番号 (0/2/4)
+;   +12 ボリュームレジスタ番号 (8/9/10)
+;   +13 チャンネルマスク (%001/%010/%100)
+;   +14 予備
+;   +15 予備
 ; ====================================================================================================
 SECTION bss_user
 
 SOUNDDRV_WORKAREA:
-; ----------------------------------------------------------------------------------------------------
-; H.TIMIフックバックアップ
-; ----------------------------------------------------------------------------------------------------
 SOUNDDRV_H_TIMI_BACKUP:
-    DEFS 5    
+    DEFS 5
 
-; ----------------------------------------------------------------------------------------------------
-; ドライバステータス
-; ----------------------------------------------------------------------------------------------------
 SOUNDDRV_STATE:
-    DB  SOUNDDRV_STATE_STOP         ; サウンドドライバ状態初期値
+    DB  SOUNDDRV_STATE_STOP
 
-; ----------------------------------------------------------------------------------------------------
-; ドライバワークエリア
-; ----------------------------------------------------------------------------------------------------
-SOUNDDRV_WK_MIXING_TONE:
-    DB  %00000000                   ; PSGレジスタ7のWK(bit7〜5:Tone設定用)計算用
-SOUNDDRV_WK_MIXING_NOISE:
-    DB  %00000000                   ; PSGレジスタ7のWK(bit7〜5:Noise設定用)計算用
+SOUNDDRV_ACTIVE_MASK:
+    DB  0
+SOUNDDRV_SFX_MASK:
+    DB  0
+SOUNDDRV_MIX_DIRTY:
+    DB  0
+SOUNDDRV_BGM_PRI:
+    DB  0
+SOUNDDRV_SFX_PRI:
+    DB  0
+SOUNDDRV_TMP_FLAG:
+    DB  0
+SOUNDDRV_TMP_BIT:
+    DB  0
 
-; ----------------------------------------------------------------------------------------------------
-; BGMワークエリア
-; ----------------------------------------------------------------------------------------------------
 SOUNDDRV_BGMWK:
-    ; BGMトラック1(=ChA)
-    DB  $00                         ; +0 ウェイトカウンタ(1音＝n/60秒)
-    DW  $0000                       ; +1,2 トラックデータの取得アドレス
-    DW  $0000                       ; +3,4 トラックデータの先頭アドレス
-    DB  $00                         ; +5 デチューン
-    DB  $00                         ; +6 ミキシング (bit0=Tont,bit1=Noise 0=On,1=Off)
-    DB  $00                         ; +7 ボリューム
-    DB  $00                         ; +8 トーン(下位)
-    DB  $00                         ; +9 トーン(上位)
-    DB  $00                         ; +A ノイズトーン
-    DB  $00                         ; +B 予備
-    DB  $00                         ; +C 予備
-    DB  $00                         ; +D 予備
-    DB  $00                         ; +E 予備
-    DB  $00                         ; +F 予備
-    ; BGMトラック2(=ChB)
-    DB  $00                         ; +0 ウェイトカウンタ(1音＝n/60秒)
-    DW  $0000                       ; +1,2 トラックデータの取得アドレス
-    DW  $0000                       ; +3,4 トラックデータの先頭アドレス
-    DB  $00                         ; +5 デチューン
-    DB  $00                         ; +6 ミキシング (bit0=Tont,bit1=Noise 0=On,1=Off)
-    DB  $00                         ; +7 ボリューム
-    DB  $00                         ; +8 トーン(下位)
-    DB  $00                         ; +9 トーン(上位)
-    DB  $00                         ; +A ノイズトーン
-    DB  $00                         ; +B 予備
-    DB  $00                         ; +C 予備
-    DB  $00                         ; +D 予備
-    DB  $00                         ; +E 予備
-    DB  $00                         ; +F 予備
-    ; BGMトラック3(ChC)
-    DB  $00                         ; +0 ウェイトカウンタ(1音＝n/60秒)
-    DW  $0000                       ; +1,2 トラックデータの取得アドレス
-    DW  $0000                       ; +3,4 トラックデータの先頭アドレス
-    DB  $00                         ; +5 デチューン
-    DB  $00                         ; +6 ミキシング (bit0=Tont,bit1=Noise 0=On,1=Off)
-    DB  $00                         ; +7 ボリューム
-    DB  $00                         ; +8 トーン(下位)
-    DB  $00                         ; +9 トーン(上位)
-    DB  $00                         ; +A ノイズトーン
-    DB  $00                         ; +B 予備
-    DB  $00                         ; +C 予備
-    DB  $00                         ; +D 予備
-    DB  $00                         ; +E 予備
-    DB  $00                         ; +F 予備
+    DEFS SOUNDDRV_WORK_DATASIZE*3
 
-SOUNDDRV_DUMMYWK:
-    ; ダミー
-    DB  $00
-    DW  $0000
-    DW  $0000
-    DB  $00
-    DB  $00
-    DB  $00
-    DB  $00
-    DB  $00
-    DB  $00
-    DB  $00
-    DB  $00
-    DB  $00
-    DB  $00
-    DB  $00
-
-; ----------------------------------------------------------------------------------------------------
-; SFXワークエリア
-; ----------------------------------------------------------------------------------------------------
 SOUNDDRV_SFXWK:
-    ; SFXトラック1(=ChA)
-    DB  $00                         ; +0 ウェイトカウンタ(1音＝n/60秒)
-    DW  $0000                       ; +1,2 トラックデータの取得アドレス
-    DW  $0000                       ; +3,4 トラックデータの先頭アドレス
-    DB  $00                         ; +5 デチューン
-    DB  $00                         ; +6 ミキシング (bit0=Tont,bit1=Noise 0=On,1=Off)
-    DB  $00                         ; +7 ボリューム
-    DB  $00                         ; +8 トーン(下位)
-    DB  $00                         ; +9 トーン(上位)
-    DB  $00                         ; +A ノイズトーン
-    DB  $00                         ; +B 予備
-    DB  $00                         ; +C 予備
-    DB  $00                         ; +D 予備
-    DB  $00                         ; +E 予備
-    DB  $00                         ; +F プライオリティ(0:低、255:高)
-    ; SFXトラック2(=ChB)
-    DB  $00                         ; +0 ウェイトカウンタ(1音＝n/60秒)
-    DW  $0000                       ; +1,2 トラックデータの取得アドレス
-    DW  $0000                       ; +3,4 トラックデータの先頭アドレス
-    DB  $00                         ; +5 デチューン
-    DB  $00                         ; +6 ミキシング (bit0=Tont,bit1=Noise 0=On,1=Off)
-    DB  $00                         ; +7 ボリューム
-    DB  $00                         ; +8 トーン(下位)
-    DB  $00                         ; +9 トーン(上位)
-    DB  $00                         ; +A ノイズトーン
-    DB  $00                         ; +B 予備
-    DB  $00                         ; +C 予備
-    DB  $00                         ; +D 予備
-    DB  $00                         ; +E 予備
-    DB  $00                         ; +F プライオリティ(0:低、255:高)
-    ; SFXトラック3(=ChC)
-    DB  $00                         ; +0 ウェイトカウンタ(1音＝n/60秒)
-    DW  $0000                       ; +1,2 トラックデータの取得アドレス
-    DW  $0000                       ; +3,4 トラックデータの先頭アドレス
-    DB  $00                         ; +5 デチューン
-    DB  $00                         ; +6 ミキシング (bit0=Tont,bit1=Noise 0=On,1=Off)
-    DB  $00                         ; +7 ボリューム
-    DB  $00                         ; +8 トーン(下位)
-    DB  $00                         ; +9 トーン(上位)
-    DB  $00                         ; +A ノイズトーン
-    DB  $00                         ; +B 予備
-    DB  $00                         ; +C 予備
-    DB  $00                         ; +D 予備
-    DB  $00                         ; +E 予備
-    DB  $00                         ; +F プライオリティ(0:低、255:高)
-
+    DEFS SOUNDDRV_WORK_DATASIZE*3

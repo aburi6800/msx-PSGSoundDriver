@@ -12,6 +12,9 @@ z88dk(zcc)でコンパイルできる形にしています。
 - 効果音の割り込み再生に対応
 - 効果音の再生優先度（プライオリティ）を設定可能
 - ノイズON/OFF、トーン、ノイズトーン、ボリューム、デチューンに対応
+- 一時停止／再開に対応
+- PSGへの書き込みはBIOS(WRTPSG)を経由せず、I/Oポート($A0/$A1)への直接書き込みで行います。BIOSのWRTPSGはレジスタ選択とデータ書き込みの間で割り込みを再許可するため、割り込み処理内から呼ぶと別のPSGアクセスと競合する可能性があります。
+    - なお、初期化もPSGレジスタの直接初期化のみで、BIOSのPLAY文用キューは初期化しません。PLAY文との併用は想定していません。
 - `lc2asm.py`で、LovelyComposerで制作したデータを変換して使用可能（制約あり）
 
 ## 実行サンプル
@@ -64,15 +67,14 @@ z88dkに含まれるz88dk-z80asmや他のアセンブラを利用することも
 >注意 :  
 >以下のラベル定義部分以降についてはワークエリアです。  
 >zccでコンパイルする場合は適切にアドレッシングされますが、そうでない場合はRAM($8000〜など)にアドレッシングされるようにORG指定してください。  
->- SOUNDDRV_WORKAREA : 120byte  
+>- SOUNDDRV_WORKAREA : 109byte  
 >
 >この内訳は以下のようになっています。(配置順は変えないでください)
 >- SOUNDDRV_H_TIMI_BACKUP : 5byte
 >- SOUNDDRV_STATE : 1byte
->- SOUNDDRV_WK_MIXING_TONE : 1byte
->- SOUNDDRV_WK_MIXING_NOISE : 1byte
+>- SOUNDDRV_ACTIVE_MASK : 1byte
+>- (ドライバ内部ワーク) : 6byte
 >- SOUNDDRV_BGMWK : 48byte
->- SOUNDDRV_DUMMYWK : 16byte
 >- SOUNDDRV_SFXWK : 48byte
 
 ## 使用方法
@@ -88,7 +90,8 @@ EXTERN SOUNDDRV_SFXPLAY
 EXTERN SOUNDDRV_STOP
 EXTERN SOUNDDRV_PAUSE
 EXTERN SOUNDDRV_RESUME
-EXTERN SOUNDDRV_STATUS
+EXTERN SOUNDDRV_STATE
+EXTERN SOUNDDRV_ACTIVE_MASK
 ```
 - プログラムの初期処理で、ドライバの初期化ルーチン(`SOUNDDRV_INIT`)をCALLします。
     - この初期化ルーチンの中で`H.TIMI`フックのコード（5byte）をバックアップし、ドライバを実行するように書き換えを行います。
@@ -135,12 +138,19 @@ EXTERN SOUNDDRV_STATUS
 ```
     CALL SOUNDDRV_RESUME
 ```
-- `SOUNDDRV_STATUS`
+- `SOUNDDRV_STATE`
     - ドライバのステータスを取得する。
     - bit 0は再生中であれば1、停止中であれば0となる。
     - bit 1は一時停止中であれば1、以外は0となる。
 ```
-    LD A,(SOUNDDRV_STATUS)
+    LD A,(SOUNDDRV_STATE)
+```
+- `SOUNDDRV_ACTIVE_MASK`
+    - トラックごとの再生状態を取得する。
+    - bit 0〜2はBGMトラック1〜3、bit 3〜5は効果音トラック1〜3に対応し、再生中であれば1となる。
+    - ワークエリア内部を直接参照せず、再生中かどうかを判定したい場合に使用する。
+```
+    LD A,(SOUNDDRV_ACTIVE_MASK)
 ```
 
 ## データ構造
@@ -260,6 +270,14 @@ LovelyComposerの機能に対し、作成されるデータには以下の制約
 - パン指定は無視されます。
 
 ## 改訂履歴
+
+2026/12/20  Version 2.0.0
+- psgdriver.asm  
+    - ワークエリア構造とEXEC処理を最適化し、CPU負荷を大幅に削減（実曲平均で従来比約85%減）
+    - PSG書き込みをBIOS(WRTPSG/GICINI)経由からI/Oポートへの直接書き込みに変更
+    - トラックごとの再生状態を示す`SOUNDDRV_ACTIVE_MASK`を追加
+    - ワークエリアサイズを120byteから109byteに変更（内部レイアウトも変更のため、ワーク内部を直接参照している場合は要修正）
+    - APIと曲データ形式は従来通り互換。ただし音長0（仕様外）は255として扱う
 
 2023/06/11  Version 1.6.1
 - lc2asm.py  

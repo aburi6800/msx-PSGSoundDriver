@@ -11,7 +11,10 @@ It is in a form that can be compiled with z88dk (zcc).
 Supported functions are as follows:  
 - Supports interrupted playback of sound effects  
 - Playback priority can be set for sound effects  
-- Supports noise ON/OFF, tone, noise tone, volume, and detuning  
+- Supports noise ON/OFF, tone, noise tone, volume, and detuning
+- Supports pause / resume
+- PSG writes are done directly via I/O ports ($A0/$A1), not through the BIOS (WRTPSG). The BIOS WRTPSG re-enables interrupts between register selection and data write, so calling it from an interrupt handler can conflict with other PSG accesses.
+    - Initialization also only initializes the PSG registers directly and does not reset the BIOS PLAY statement queue. Use together with the PLAY statement is not assumed.
 - Data created with LovelyComposer can be converted with `lc2asm.py` (with restrictions)
 
 ## Execution Sample
@@ -64,15 +67,14 @@ Other assemblers also use few z88dk-specific features such as macros, which can 
 >Note :  
 >The area after the label definition part below is a work area.  
 If you compile with >zcc, it will be properly addressed, otherwise specify ORG to be addressed to RAM area($8000~, etc.).
->- SOUNDDRV_WORKAREA : 120byte  
+>- SOUNDDRV_WORKAREA : 109byte  
 >
 >This breakdown is as follows. (do not change the order of placement)
 >- SOUNDDRV_H_TIMI_BACKUP : 5byte
 >- SOUNDDRV_STATE : 1byte
->- SOUNDDRV_WK_MIXING_TONE : 1byte
->- SOUNDDRV_WK_MIXING_NOISE : 1byte
+>- SOUNDDRV_ACTIVE_MASK : 1byte
+>- (driver internal work) : 6byte
 >- SOUNDDRV_BGMWK : 48byte
->- SOUNDDRV_DUMMYWK : 16byte
 >- SOUNDDRV_SFXWK : 48byte
 
 ## How to use
@@ -88,7 +90,8 @@ EXTERN SOUNDDRV_SFXPLAY
 EXTERN SOUNDDRV_STOP
 EXTERN SOUNDDRV_PAUSE
 EXTERN SOUNDDRV_RESUME
-EXTERN SOUNDDRV_STATUS
+EXTERN SOUNDDRV_STATE
+EXTERN SOUNDDRV_ACTIVE_MASK
 ```
 - Next, CALL the driver initialization routine (`SOUNDDRV_INIT`) in the initial processing of the program.
     - In this initialization routine, the H.TIMI hook code (5 bytes) is backed up and rewritten to run the driver.
@@ -137,12 +140,19 @@ After the above preparation, the driver can be controlled by following the steps
 ```
     CALL SOUNDDRV_RESUME            ; BGM and SFX unpause
 ```
-- `SOUNDDRV_STATUS`
+- `SOUNDDRV_STATE`
     - Obtain driver status.
     - Bit 0 is 1 if playback is in progress and 0 if stopped.
     - Bit 1 is set to 1 if the program is paused, otherwise it is set to 0.
 ```
-    LD A,(SOUNDDRV_STATUS)          ; get driver status
+    LD A,(SOUNDDRV_STATE)           ; get driver status
+```
+- `SOUNDDRV_ACTIVE_MASK`
+    - Obtain the playback state of each track.
+    - Bits 0-2 correspond to BGM tracks 1-3 and bits 3-5 to SFX tracks 1-3; a bit is 1 while that track is playing.
+    - Use this to check whether a track is playing without peeking at the internal work area.
+```
+    LD A,(SOUNDDRV_ACTIVE_MASK)     ; get per-track playback state
 ```
 
 ## Data Structures
@@ -262,6 +272,14 @@ Data conversion has the following limitations to LovelyComposer's functionality:
 - The pan specification is ignored.
 
 ## Release notes
+
+2026/12/20  Version 2.0.0
+- psgdriver.asm  
+    - Optimized the work area structure and EXEC processing, greatly reducing CPU load (about 85% less on average with real music data)
+    - Changed PSG writes from BIOS (WRTPSG/GICINI) calls to direct I/O port writes
+    - Added `SOUNDDRV_ACTIVE_MASK`, which shows the playback state of each track
+    - Changed the work area size from 120 bytes to 109 bytes (the internal layout also changed, so code that references the work area internals directly needs updating)
+    - The API and music data format remain compatible. Note length 0 (out of spec) is treated as 255.
 
 2023/06/11  Version 1.6.1
 - lc2asm.py  
